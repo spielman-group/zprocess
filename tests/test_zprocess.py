@@ -29,12 +29,39 @@ from zprocess import (ZMQServer, ZMQClient, Process, TimeoutError, ProcessExited
                       KillLock, interrupt_main_thread)
 import zprocess.clientserver as clientserver
 from zprocess.clientserver import _typecheck_or_convert_data
-from zprocess.process_tree import EventBroker, ReadQueue, ProcessTree
+from zprocess.process_tree import EventBroker, ReadQueue, ProcessTree, OutputInterceptor
 default_process_tree = ProcessTree(allow_insecure=True)
 zprocess.set_default_process_tree(default_process_tree)
 shared_secret = default_process_tree.shared_secret
 from zprocess.security import SecureContext, generate_shared_secret
 from zprocess.tasks import Task, TaskQueue
+
+
+def test_capture_preserves_live_output_and_separates_runs(capfd):
+    with capfd.disabled(), zmq.Context.instance().socket(zmq.PULL) as sink:
+        sink.rcvtimeo = 5000
+        port = sink.bind_to_random_port('tcp://127.0.0.1')
+        stream = OutputInterceptor('127.0.0.1', port, 'stdout', allow_insecure=True)
+        stream.connect()
+        try:
+            stream.start_capture(8)
+            print('first', end='')
+            assert sink.recv_multipart() == [b'stdout', b'first']
+            os.write(1, b'12345678')
+            assert stream.stop_capture() == (b'12345678', True)
+            os.write(1, b'idle')
+            stream.start_capture(8)
+            os.write(1, b'last')
+            assert stream.stop_capture() == (b'last', False)
+            received = b''
+            while len(received) < 16:
+                received += sink.recv_multipart()[1]
+            assert received == b'12345678idlelast'
+            stream.start_capture(8)
+        finally:
+            stream.disconnect()
+            stream.sock.close(linger=0)
+        assert stream.stop_capture() is None
 
 
 class TestError(Exception):

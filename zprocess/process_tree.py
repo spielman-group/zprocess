@@ -675,6 +675,7 @@ class StreamProxy(object):
         else:
             self.sched_yield = lambda: time.sleep(0)
         self.buffer = _StreamProxyBuffer(self)
+        self.capture = None
 
     def write(self, s, charformat=None):
         if isinstance(s, str):
@@ -705,8 +706,13 @@ class StreamProxy(object):
             # decrease the odds of this with thread yielding. This seemed like
             # the better compromise than sending everything through the pipes and
             # possibly reordering stdout and stderr for ordinary Python output.
-            self.sock.send_multipart([charformat, s])
-        # os.write(self.fd, s)
+            self._send(charformat, s)
+
+    def _send(self, charformat, data):
+        # Both write paths hold the same socket lock.
+        if self.capture is not None:
+            self.capture.write(data)
+        self.sock.send_multipart([charformat, data])
 
     def close(self):
         os.close(self.fd)
@@ -719,6 +725,21 @@ class StreamProxy(object):
 
     def flush(self):
         pass
+
+
+class _OutputTail:
+    """The last limit bytes of a redirected stream, written under the socket lock."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.data = bytearray()
+        self.truncated = False
+
+    def write(self, data):
+        if len(self.data) + len(data) > self.limit:
+            self.truncated = True
+            del self.data[:len(self.data) + len(data) - self.limit]
+        self.data.extend(data[-self.limit:])
 
 
 class OutputInterceptor(object):
@@ -760,6 +781,8 @@ class OutputInterceptor(object):
         self.read_pipe_fd = None
         self.mainloop_thread = None
         self.shutting_down = False
+        self._boundary = None
+        self._capturing = False
 
         ip = gethostbyname(host)
         connection_details = (ip, port, shared_secret, allow_insecure)
@@ -874,6 +897,7 @@ class OutputInterceptor(object):
             # write to it, and we will read from the read end of the pipe in a 
             # thread to pass their output to the zmq socket.
             self.read_pipe_fd, write_pipe_fd = os.pipe()
+            self.proxy = StreamProxy(write_pipe_fd, self.sock, self.socklock, self.streamname)
             self.mainloop_thread = threading.Thread(target=self._mainloop)
             self.mainloop_thread.daemon = True
             self.mainloop_thread.start()
@@ -888,9 +912,41 @@ class OutputInterceptor(object):
             # to the stream will have the output passed directly to the zmq socket,
             # and any other code inspecting sys.stdout/sderr's fileno() will see
             # the write end of our redirection pipe.
-            proxy = StreamProxy(write_pipe_fd,
-                                self.sock, self.socklock, self.streamname)
-            setattr(sys, self.streamname, proxy)
+            setattr(sys, self.streamname, self.proxy)
+
+    def _set_capture(self, capture):
+        # Python writes go straight to the socket, but native writes may still be in
+        # the pipe. Switch at a fresh random marker, stripped by the reader before
+        # forwarding. Write outside the socket lock so the reader can drain a full pipe.
+        with self.connect_disconnect_lock:
+            # A GUI may redirect output while the captured work is still running.
+            if self.streams_connected[self.streamname] is not self:
+                return False
+            self._flush()
+            ready = threading.Event()
+            marker = os.urandom(24).hex().encode('ascii')
+            with self.socklock:
+                if self._boundary is not None:
+                    return False
+                self._boundary = marker, capture, ready
+            os.write(self.proxy.fileno(), marker)
+        return ready.wait(5) and self.streams_connected[self.streamname] is self
+
+    def start_capture(self, limit):
+        """Copy up to the last limit bytes of Python and descriptor output while
+        continuing to forward this stream. Only one capture may run at a time."""
+        if limit <= 0:
+            raise ValueError('Capture limit must be positive')
+        self._capturing = self._set_capture(_OutputTail(limit))
+
+    def stop_capture(self):
+        """Return (bytes, truncated), or None if the pipe could not be drained."""
+        capture = self.proxy.capture
+        complete = self._set_capture(None) and self._capturing
+        self._capturing = False
+        if complete:
+            return bytes(capture.data), capture.truncated
+        return None
 
     def disconnect(self):
         """Stop output redirection"""
@@ -915,12 +971,22 @@ class OutputInterceptor(object):
             # remaining subprocesses will get a broken pipe error if they try to
             # write output.
             self.shutting_down = True
-            os.write(proxy_stream.fileno(), b'<dummy message>')
+            try:
+                os.write(proxy_stream.fileno(), b'<dummy message>')
+            except BrokenPipeError:
+                # A pending write may already have woken the reader and closed the pipe.
+                pass
             proxy_stream.close()
             setattr(sys, self.streamname, orig_stream)
             self.mainloop_thread.join()
             self.mainloop_thread = None
-            self.shutting_down = False          
+            self.shutting_down = False
+            if self._boundary is not None:
+                _, _, ready = self._boundary
+                self._boundary = None
+                ready.set()
+            self._capturing = False
+            self.proxy.capture = None
 
     def _mainloop(self):
         streamname_bytes = self.streamname.encode('utf8')
@@ -945,6 +1011,7 @@ class OutputInterceptor(object):
             # privileges. Best we can do it to call sched_yield from the other
             # thread.
             pass
+        pending = b''
         while True:
             s = os.read(self.read_pipe_fd, 4096)
             with self.socklock:
@@ -952,7 +1019,22 @@ class OutputInterceptor(object):
                     os.close(self.read_pipe_fd)
                     self.read_pipe_fd = None
                     break
-                self.sock.send_multipart([streamname_bytes, s])
+                if self._boundary is not None:
+                    marker, capture, ready = self._boundary
+                    before, found, after = (pending + s).partition(marker)
+                    # A pipe read may split the marker, or include later output.
+                    pending = b'' if found else before[1 - len(marker):]
+                    before = before[:len(before) - len(pending)]
+                    if before:
+                        self.proxy._send(streamname_bytes, before)
+                    if not found:
+                        continue
+                    self.proxy.capture = capture
+                    self._boundary = None
+                    ready.set()
+                    s = after
+                if s:
+                    self.proxy._send(streamname_bytes, s)
 
 
 class RichStreamHandler(logging.StreamHandler):
