@@ -344,6 +344,16 @@ class ExternalBroker(object):
         self.out_port = out_port
 
 
+def _event_identifier(identifier):
+    if isinstance(identifier, bytes):
+        try:
+            return identifier.decode('utf8')
+        except UnicodeDecodeError:
+            # Keep the existing string representation for opaque binary IDs.
+            pass
+    return str(identifier)
+
+
 class Event(object):
 
     def __init__(self, process_tree, event_name, role='wait', external_broker=None):
@@ -420,12 +430,12 @@ class Event(object):
             raise ValueError(msg)
         with self.pushlock:
             self.push.send_multipart([self._encoded_event_name,
-                                    str(identifier).encode('utf8'),
+                                    _event_identifier(identifier).encode('utf8'),
                                     pickle.dumps(data,
                                         protocol=zprocess.PICKLE_PROTOCOL)])
 
     def wait(self, identifier, timeout=None):
-        identifier = str(identifier)
+        identifier = _event_identifier(identifier)
         if not self.can_wait:
             msg = ("Instantiate Event with role='wait' " +
                    "or 'both' to be able to wait for events")

@@ -1,3 +1,4 @@
+import os
 import sys
 import curses
 import locale
@@ -142,7 +143,10 @@ class RemoteProcessServerCurses(RemoteProcessServer):
                     thead = [curses.ACS_LTEE, ' ']
                 else:
                     thead = [curses.ACS_LLCORNER, ' ']
-                args = '"' + ' '.join(self.children[pid].args) + '"'
+                argv = self.children[pid].args
+                if isinstance(argv, (str, bytes, os.PathLike)):
+                    argv = [argv]
+                args = '"' + ' '.join(map(os.fsdecode, argv)) + '"'
                 rc = self.children[pid].poll()
                 if pid not in self.orphans:
                     if rc is None:
@@ -251,7 +255,7 @@ class RemoteProcessServerCurses(RemoteProcessServer):
                         s = s[:scr_width-x]
                     slen = len(s)
                     if isinstance(s, str):
-                        s = s.encode(self.encoding)
+                        s = s.encode(self.encoding, errors='backslashreplace')
                     if attr is None:
                         self.addstr(y, x, s)
                     else:

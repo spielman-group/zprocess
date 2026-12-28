@@ -757,6 +757,19 @@ class TestConcurrentEventProcess(Process):
 
 
 class EventTests(unittest.TestCase):
+    def test_event_identifiers(self):
+        broker = EventBroker(bind_address='tcp://127.0.0.1')
+        details = ExternalBroker('127.0.0.1', broker.in_port, broker.out_port)
+        event = default_process_tree.event('shot', role='both', external_broker=details)
+        event.post(b'run', data=b'\x00\xff')
+        self.assertEqual(event.wait('run', timeout=1), b'\x00\xff')
+        event.post("b'run'", data='literal')
+        event.post('run', data='text')
+        self.assertEqual(event.wait(b'run', timeout=1), 'text')
+        for posted, wanted in [('\u03bc', b'\xce\xbc'), (b'\xff', b'\xff'), (42, '42')]:
+            event.post(posted, data='received')
+            self.assertEqual(event.wait(wanted, timeout=1), 'received')
+
     def test_events(self):
         proc = TestEventProcess()
         event = default_process_tree.event('hello', role='wait')

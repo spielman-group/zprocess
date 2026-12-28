@@ -1,4 +1,5 @@
 import sys
+import subprocess
 import runpy
 from pathlib import Path
 import unittest
@@ -36,6 +37,23 @@ def test_worker_import_path(path):
     with patch.object(ProcessTree, 'connect_to_parent', return_value=tree):
         runpy.run_module('zprocess.process_class_wrapper', run_name='__main__')
     tree.to_parent.put.assert_called_with(payload)
+
+
+def test_curses_displays_byte_arguments():
+    pytest.importorskip('curses')
+    from zprocess.remote import curses_server
+
+    args = [sys.executable, '-I', '-B', '-S', '-c', b'pass']
+    with subprocess.Popen(args) as child:
+        child.wait(timeout=5)
+        server = Mock(
+            children={child.pid: child}, parents={child.pid: 'localhost'}, orphans=set()
+        )
+        with patch.object(curses_server, 'curses') as terminal:
+            terminal.color_pair.return_value = terminal.A_BOLD = 0
+            lines = curses_server.RemoteProcessServerCurses.get_lines(server)
+        assert lines[1][-1][0].endswith('-c pass"')
+        assert child.args[-1] == b'pass'
 
 
 class ZprocessRemoteTests(unittest.TestCase):
