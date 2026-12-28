@@ -1,4 +1,3 @@
-import io
 import sys
 from pathlib import Path
 import os
@@ -30,30 +29,68 @@ from zprocess.zlog.server import (
 @pytest.mark.parametrize('handler_class', [
     FileHandler, RotatingFileHandler, TimedRotatingFileHandler,
 ])
-@pytest.mark.parametrize('options, expected', [
-    ({}, 'utf8'),
-    ({'encoding': 'utf-16-le'}, 'utf-16-le'),
+@pytest.mark.parametrize('prefix, options, encoding, errors', [
+    pytest.param(None, {}, 'utf8', 'strict', id='new'),
+    pytest.param(b'caf\xc3\xa9\n', {}, 'utf8', 'strict', id='utf8-append'),
+    pytest.param(b'caf\xe9\n', {}, 'ascii', 'backslashreplace', id='legacy-append'),
+    pytest.param(
+        b'x' * (64 * 1024) + b'\xe9\n',
+        {},
+        'ascii',
+        'backslashreplace',
+        id='large-legacy-append',
+    ),
+    pytest.param(
+        'café\n'.encode('utf-16-le'),
+        {'encoding': 'utf-16-le'},
+        'utf-16-le',
+        'strict',
+        id='explicit-encoding',
+    ),
 ])
-def test_unicode_log_message(handler_class, options, expected):
-    data = io.BytesIO()
+def test_unicode_log_message(tmp_path, handler_class, prefix, options, encoding, errors):
+    path = tmp_path / 'zlog.log'
+    if prefix is not None:
+        path.write_bytes(prefix)
+    builtin_open = open
 
-    def open_in_memory(path, mode, encoding, **kwargs):
-        # Simulate the Windows locale even when running on a UTF-8 system.
+    def open_with_legacy_locale(path, mode, encoding, **kwargs):
         if encoding in (None, 'locale'):
             encoding = 'cp1252'
-        return io.TextIOWrapper(data, encoding=encoding, newline='\n')
+        return builtin_open(path, mode, encoding=encoding, **kwargs)
 
     with (
-        patch('builtins.open', open_in_memory),
-        patch('os.path.exists', return_value=False),
+        patch('builtins.open', open_with_legacy_locale),
+        patch('zprocess.zlog.server.os.open', wraps=os.open) as probe,
         patch('zprocess.zlog.server.logger', create=True),
     ):
-        handler = handler_class('in-memory.log', **options)
+        handler = handler_class(path, **options)
         try:
+            probe.assert_not_called()
             handler.log(b'client', '1 μA')
-            assert data.getvalue() == '1 μA\n'.encode(expected)
         finally:
             handler.close()
+
+    if prefix is None or options or len(prefix) > 64 * 1024:
+        probe.assert_not_called()
+    expected = ('1 μA' + os.linesep).encode(encoding, errors)
+    assert path.read_bytes() == (prefix or b'') + expected
+
+
+def test_rotated_log_starts_in_utf8(tmp_path):
+    path = tmp_path / 'zlog.log'
+    legacy = b'caf\xe9\n'
+    path.write_bytes(legacy)
+
+    with patch('zprocess.zlog.server.logger', create=True):
+        handler = RotatingFileHandler(path, maxBytes=len(legacy), backupCount=1)
+        try:
+            handler.log(b'client', '1 μA')
+        finally:
+            handler.close()
+
+    assert (tmp_path / 'zlog.log.1').read_bytes() == legacy
+    assert path.read_bytes() == ('1 μA' + os.linesep).encode('utf8')
 
 
 class Client(object):

@@ -1,5 +1,6 @@
 import sys
 import os
+import stat
 import traceback
 import logging
 import logging.handlers
@@ -11,6 +12,7 @@ from zprocess.clientserver import ERR_INVALID_COMMAND  # Re-exported
 
 # If no client writes to a file in this time, we close it:
 FILE_CLOSE_TIMEOUT = 5
+_UTF8_CHECK_LIMIT = 64 * 1024
 
 ERR_WRONG_NUM_ARGS = b'error: wrong number of arguments'
 ERR_BAD_ENCODING = b'error: filepath not UTF8 encoded or contains nulls'
@@ -29,9 +31,48 @@ class FileHandler(logging.FileHandler):
     def __init__(self, filepath, **kwargs):
         # Don't open the file until logging is requested:
         kwargs['delay'] = True
+        self._default_encoding = 'encoding' not in kwargs
         kwargs.setdefault('encoding', 'utf8')
         super(FileHandler, self).__init__(filepath, **kwargs)
         self.clients = set()
+
+    def _open(self):
+        stream = super()._open()
+        if not self._default_encoding or not self.mode.startswith('a'):
+            return stream
+
+        try:
+            file_info = os.fstat(stream.fileno())
+            if (
+                stat.S_ISREG(file_info.st_mode)
+                and file_info.st_size
+                and not self._existing_log_is_utf8(file_info)
+            ):
+                # ASCII escapes keep appends compatible with legacy Windows logs.
+                stream.reconfigure(encoding='ascii', errors='backslashreplace')
+        except BaseException:
+            stream.close()
+            raise
+        return stream
+
+    def _existing_log_is_utf8(self, file_info):
+        # A prefix cannot identify the encoding of the rest of the file.
+        if file_info.st_size > _UTF8_CHECK_LIMIT:
+            return False
+
+        flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
+        try:
+            with os.fdopen(os.open(self.baseFilename, flags), 'rb') as existing:
+                # The path may have changed since we opened the append stream.
+                if not os.path.samestat(file_info, os.fstat(existing.fileno())):
+                    return False
+                contents = existing.read(_UTF8_CHECK_LIMIT + 1)
+            if len(contents) > _UTF8_CHECK_LIMIT:
+                return False
+            contents.decode('utf8')
+        except (OSError, UnicodeDecodeError):
+            return False
+        return True
 
     @classmethod
     def instance(cls, filepath, **kwargs):
