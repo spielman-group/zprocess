@@ -1,3 +1,4 @@
+import io
 import sys
 from pathlib import Path
 import os
@@ -5,6 +6,7 @@ import uuid
 import shutil
 import zmq
 import unittest
+from unittest.mock import patch
 import pytest
 
 THIS_DIR = Path(__file__).absolute().parent
@@ -16,11 +18,43 @@ if PROJECT_ROOT not in [Path(s).absolute() for s in sys.path]:
 
 from zprocess.zlog.server import (
     ZMQLogServer,
+    FileHandler,
     ERR_INVALID_COMMAND,
     ERR_WRONG_NUM_ARGS,
     ERR_BAD_ENCODING,
-    RotatingFileHandler
+    RotatingFileHandler,
+    TimedRotatingFileHandler,
 )
+
+
+@pytest.mark.parametrize('handler_class', [
+    FileHandler, RotatingFileHandler, TimedRotatingFileHandler,
+])
+@pytest.mark.parametrize('options, expected', [
+    ({}, 'utf8'),
+    ({'encoding': 'utf-16-le'}, 'utf-16-le'),
+])
+def test_unicode_log_message(handler_class, options, expected):
+    data = io.BytesIO()
+
+    def open_in_memory(path, mode, encoding, **kwargs):
+        # Simulate the Windows locale even when running on a UTF-8 system.
+        if encoding in (None, 'locale'):
+            encoding = 'cp1252'
+        return io.TextIOWrapper(data, encoding=encoding, newline='\n')
+
+    with (
+        patch('builtins.open', open_in_memory),
+        patch('os.path.exists', return_value=False),
+        patch('zprocess.zlog.server.logger', create=True),
+    ):
+        handler = handler_class('in-memory.log', **options)
+        try:
+            handler.log(b'client', '1 μA')
+            assert data.getvalue() == '1 μA\n'.encode(expected)
+        finally:
+            handler.close()
+
 
 class Client(object):
     """Context manager for a mock client"""

@@ -29,6 +29,7 @@ class FileHandler(logging.FileHandler):
     def __init__(self, filepath, **kwargs):
         # Don't open the file until logging is requested:
         kwargs['delay'] = True
+        kwargs.setdefault('encoding', 'utf8')
         super(FileHandler, self).__init__(filepath, **kwargs)
         self.clients = set()
 

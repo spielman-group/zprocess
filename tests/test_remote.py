@@ -1,6 +1,8 @@
 import sys
+import runpy
 from pathlib import Path
 import unittest
+from unittest.mock import Mock, patch
 import pytest
 import zmq
 
@@ -19,6 +21,21 @@ class TestProcess(Process):
     def run(self):
         item = self.from_parent.get()
         self.to_parent.put(item)
+
+
+@pytest.mark.parametrize(
+    'path', [f'{__name__}.TestProcess', f'{__name__}.TestProcess'.encode()],
+    ids=['text', 'bytes'],
+)
+def test_worker_import_path(path):
+    tree = ProcessTree()
+    tree.from_parent = Mock()
+    tree.to_parent = Mock()
+    payload = b'\x00\xff'
+    tree.from_parent.get.side_effect = [(None, None, None), path, ((), {}), payload]
+    with patch.object(ProcessTree, 'connect_to_parent', return_value=tree):
+        runpy.run_module('zprocess.process_class_wrapper', run_name='__main__')
+    tree.to_parent.put.assert_called_with(payload)
 
 
 class ZprocessRemoteTests(unittest.TestCase):
